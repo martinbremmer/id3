@@ -1,0 +1,469 @@
+import os
+import io
+import codecs
+
+from PIL import Image
+
+# https://id3.org/id3v2.4.0-structure
+
+
+###########################################################
+
+# 1024
+# 840
+# 512
+# 300
+# 256
+# 128
+
+# Visual testing showed that 256 gave the best (or at least one of the best)
+# picture quality within the Mazda connect entertainment system.
+apic_size = 256
+
+
+
+###########################################################
+
+#[TALB] : "It’s… Madness Too: Another 16 Classic Tracks"
+#[TALB] : "Last Action Hero: Music From the Original Motion Picture"
+#[TALB] : "Tour of Duty 3: The Strongest Popclassics From the 60's: The Platinum Edition"
+
+
+###########################################################
+def filesize(file) -> int:
+    current = file.tell()
+    file.seek(0, os.SEEK_END)
+    size = file.tell()
+    file.seek(current)
+    return size
+
+
+def synchsafe32read(chunk) -> int:
+    if len(chunk) != 4:
+        return None
+    value = 0
+    for synchsafe in chunk:
+        if synchsafe > 0x7F:
+            return None
+        value *= 0x80
+        value += synchsafe
+    return value
+
+def synchsafe32write(length) -> bytearray:
+    synch = bytearray(4)
+    synch[0] = (length & 0x0FE00000) >> 21
+    synch[1] = (length & 0x001FC000) >> 14
+    synch[2] = (length & 0x00003F80) >> 7
+    synch[3] = (length & 0x0000007F) >> 0
+    return synch
+
+def extractstr(chunk) -> str:
+    ret = ""
+    for byte in chunk:
+        if byte == 0:
+            return ret
+        ret += chr(byte)
+    return None
+
+
+
+
+###########################################################
+class ID3header:
+    def __init__(self):
+        self.id = None
+        self.major = None
+        self.revision = None
+        self.version = None
+        self.flags = None
+        self.length = None
+        self.chunk = None
+        return
+
+    def parse(self, chunk) -> bool:
+        self.chunk = chunk
+        ##
+        if len(chunk) != 10:
+            print("No header")
+            return False
+        ##
+        self.id = chunk[:3].decode(encoding="utf-8")
+        #print(f"{self.id=}")
+        if self.id != "ID3":
+            print("No ID3 identifier")
+            return False
+        ##
+        self.major = chunk[3]
+        self.revision = chunk[4]
+        self.version = f"ID3v2.{self.major}.{self.revision}"
+        #print(f"{self.version=}")
+        if self.major == 255 or self.revision == 255:
+            print("Invalid ID3 version")
+            return False
+        ##
+        self.flags = chunk[5]
+        #print(f"{self.flags=}")
+        if self.flags != 0:
+            print("Header flags not supported yet")
+            return False
+        ##
+        self.length = synchsafe32read(chunk[6:])
+        #print(f"{self.length=}")
+        if self.length == None or self.length <= 10:
+            print("Invalid size in header")
+            return False
+        return True
+
+    def convert(self, size : int) -> None:
+        self.length = size
+        self.chunk = self.chunk[:6] + synchsafe32write(size)
+        return
+
+    def datasize(self) -> int:
+        return self.length
+
+    def toArray(self) -> bytearray:
+        # Just return the (converted?) chunk
+        return self.chunk
+
+    def toString(self) -> str:
+        # Only the version seems interresting at the moment
+        return self.version
+
+
+
+
+###########################################################
+class ID3data:
+    def __init__(self, chunk):
+        self.chunk = chunk
+        return
+
+    def convert(self) -> None:
+        # Nothing to do (yet)
+        return
+
+    def size(self) -> int:
+        return len(self.chunk)
+
+    def toArray(self) -> bytearray:
+        # Just return the chunk
+        return self.chunk
+
+    def toString(self) -> str:
+        return f"{self.chunk}"
+
+
+class ID3_APIC(ID3data):
+    def __init__(self, chunk):
+        super().__init__(chunk)
+        # https://mutagen-specs.readthedocs.io/en/latest/id3/id3v2.4.0-frames.html#apic
+        idx = 0
+        ##
+        self.enc = chunk[idx]
+        idx += 1
+        ##
+        self.mime = extractstr(chunk[idx:])
+        idx += len(self.mime) + 1
+        ##
+        self.type = chunk[idx]
+        idx += 1
+        ##
+        self.desc = extractstr(chunk[idx:])
+        idx += len(self.desc) + 1
+        ##
+        self.hdr = chunk[:idx]
+        self.data = chunk[idx:]
+        assert self.hdr + self.data == chunk
+        return
+
+    def convert(self) -> None:
+        global apic_size
+        # Gonna use Pillow and fake files to open and convert (aka save) images.
+        with Image.open(io.BytesIO(self.data)) as image:
+            #print(f"++++convertA+++++ {image.info=}")
+            # Make square
+            width = image.size[0]
+            height = image.size[1]
+            #print(f"{width=} - {height=}")
+            if width < height:
+                margin = int((height - width) / 2)
+                (left, upper, right, lower) = (20, 20, 100, 100)
+                image = image.crop((0, margin, width, margin + width))
+            if height < width:
+                margin = int((width - height) / 2)
+                image = image.crop((margin, 0, margin + height, height))
+            # Resize
+            if image.size[0] > apic_size:
+                image = image.resize(size = (apic_size, apic_size), resample = Image.LANCZOS)
+            # Force a non-progressive image (saving a file seems the only way to do that).
+            fake_file = io.BytesIO()
+            image.save(fake_file,"jpeg", progressive=False)
+            fake_file.seek(0)
+            self.data = fake_file.read()
+            #Image.LANCZOS
+            #image = Image.open(fake_file)
+            #print(f"++++convertB+++++ {image.info=}")
+        return
+
+    def size(self) -> int:
+        return len(self.hdr) + len(self.data)
+
+    def toArray(self) -> bytearray:
+        return self.hdr + self.data
+
+    def toString(self) -> str:
+        with Image.open(io.BytesIO(self.data)) as image:
+            return f" {image.format} | {image.mode} | {image.size}"
+
+
+class ID3_TXT(ID3data):
+    def __init__(self, chunk):
+        super().__init__(chunk)
+        self.enc = None
+        self.txt = None
+        self.parse()
+        return
+
+    def parse(self):
+        #print("TODO: Handle first byte encoding")
+        #print("TODO: Split up txt")
+        self.enc = int(self.chunk[0])
+        if self.enc == 0:
+            self.txt = f"{self.chunk[1:].decode(encoding="ISO-8859-1")}"
+        elif self.enc == 1:
+            self.txt = f"{self.chunk[1:].decode(encoding="utf-16")}"
+        else:
+            print(f"Unsupported txt encoding: {self.enc=}")
+            self.txt = f"{self.chunk[1:]}"
+        return
+
+    def toString(self) -> str:
+        return f"\"{self.txt}\""
+
+class ID3_TALB(ID3_TXT):
+    def __init__(self, chunk):
+        super().__init__(chunk)
+        # https://mutagen-specs.readthedocs.io/en/latest/id3/id3v2.4.0-frames.html#talb
+        return
+
+    def convert(self):
+        global apic_size
+        print("TODO: TALB conversion")
+        #self.txt = "Blaat".encode(encoding="ISO-8859-1").decode(encoding="ISO-8859-1")
+        #self.txt = codecs.encode("Blaat", encoding='utf-16-be', errors='strict').decode(encoding="ISO-8859-1")
+        #self.txt = unicode("Blaat", "ISO-8859-1")
+        print(f"{self.enc=} {self.chunk[0]=}")
+        # Force utf-16
+        self.enc = 1
+        print(f"{self.chunk}")
+        #self.chunk = b'\x01' + codecs.BOM_UTF16_LE + f"{apic_size}".encode("utf-16-le")
+        self.chunk = self.enc.to_bytes() + codecs.BOM_UTF16_LE + f"{apic_size}".encode("utf-16-le")
+        self.parse()
+        #self.txt = self.chunk.decode(encoding="ISO-8859-1")
+        print(f"{self.chunk}")
+        #self.chunk = self.txt.encode(encoding="ISO-8859-1")
+        return
+
+
+###########################################################
+class ID3frame:
+    def __init__(self):
+        self.id = None
+        self.length = None
+        self.flags = None
+        self.data = None
+        self.hdr = None
+        return
+
+    def header(self, chunk) -> bool:
+        ##
+        if len(chunk) == 0:
+            print("No frame")
+            return False
+        if chunk[0] == 0x00:
+            # Reached padding.
+            self.id = "0000"
+            self.length = len(chunk)
+            return False
+        ##
+        if len(chunk) != 10:
+            print("No frame header")
+            return False
+        ##
+        self.id = chunk[:4].decode(encoding="utf-8")
+        if not self.id.isupper() or not self.id.isalnum():
+            print(f"WARNING: Invalid frame ID \"{self.id}\"")
+        ##
+        self.length = synchsafe32read(chunk[4:8])
+        if self.length == None or self.length == 0:
+            print("Invalid frame size")
+            return False
+
+        self.flags = (chunk[8] * 0x100) + chunk[9]
+        if self.flags != 0:
+            print("Frame flags not supported yet")
+            return False
+        self.hdr = chunk
+        return True
+
+    def payload(self, chunk) -> bool:
+        ##
+        if len(chunk) != self.length:
+            print("Invalid frame payload size")
+            return False
+        ##
+        if self.id == "APIC":
+            self.data = ID3_APIC(chunk)
+        elif self.id == "TALB":
+            self.data = ID3_TALB(chunk)
+        else:
+            self.data = ID3_TXT(chunk)
+        return True
+
+    def convert(self) -> None:
+        self.data.convert()
+        self.length = self.data.size()
+        self.hdr = self.hdr[:4] + synchsafe32write(self.length) + self.hdr[8:]
+        return
+
+    def headersize(self) -> int:
+        return 10
+
+    def datasize(self) -> int:
+        return self.length
+
+    def totalsize(self) -> int:
+        return self.headersize() + self.datasize()
+
+    def isPadding(self) -> bool:
+        return self.id == "0000"
+
+    def toArray(self) -> bytearray:
+        return self.hdr + self.data.toArray()
+
+    def toString(self) -> str:
+        return f"[{self.id}] : {self.data.toString()}"
+
+
+
+###########################################################
+class ID3file:
+    def __init__(self, filename : str):
+        self.hdr = None
+        self.frames = []
+        self.mp3 = None
+        with open(filename, "rb") as file:
+            size = filesize(file)
+            print(f"{size=}")
+
+            self.hdr = ID3header()
+            if not self.hdr.parse(file.read(10)):
+                raise ValueError('No ID3 header detected.')
+
+            end = file.tell() + self.hdr.datasize()
+            while file.tell() < end:
+                frame = ID3frame()
+                if frame.header(file.read(10)):
+                    frame.payload(file.read(frame.datasize()))
+                    self.frames.append(frame)
+                else:
+                    file.seek(end)
+
+            self.mp3 = file.read(size - end)
+        return
+
+    def convert(self) -> None:
+        for f in self.frames:
+            f.convert()
+        size = 0
+        for f in self.frames:
+            size += f.totalsize()
+        self.hdr.convert(size)
+        return
+
+    def save(self, filename : str):
+        with open(filename, "wb") as file:
+            file.write(self.hdr.toArray())
+            for f in self.frames:
+                file.write(f.toArray())
+            file.write(self.mp3)
+        return
+
+    def toArray(self) -> bytearray:
+        ret = self.hdr.toArray()
+        for f in self.frames:
+            ret += f.toArray()
+        # TODO: Add MP3 data
+        return ret
+
+    def toString(self) -> str:
+        ret = f"{self.hdr.toString()}\n"
+        for f in self.frames:
+            ret += f"{f.toString()}\n"
+        return ret
+
+
+dir_music = "/home/martinb/Music"
+dir_apic  = f"{dir_music}/ID3/Match/Apic"
+dir_orig  = f"{dir_music}/Originals"
+
+
+
+
+
+
+
+print("\n---- Wierd albums")
+
+def handlefile(path):
+    name = os.path.basename(path)
+    _, extension = os.path.splitext(name)
+    if extension == ".mp3":
+        if name.startswith("01."):
+            print(f"\n{path}")
+            try:
+                img = ID3file(path)
+                print(f"{img.toString()}")
+            except Exception as e:
+                print(f"{e}")
+    return
+
+
+def loopdirs(root):
+    for entry in os.scandir(root):
+        if entry.is_file():  # check if it's a file
+            handlefile(entry.path)
+        if entry.is_dir():
+            loopdirs(entry.path)
+    return
+
+loopdirs(dir_orig)
+
+
+
+exit(0)
+
+
+print("\n---- ID3v2.3.0 (invalid)")
+
+img = ID3file(f"{dir_orig}/Red_Hot_Chili_Peppers-Stadium_Arcadium/01.Jupiter/01.Dani_California.mp3")
+print(img.toString())
+
+img = ID3file(f"{dir_orig}/Red_Hot_Chili_Peppers-Stadium_Arcadium/02.Mars/01.Desecration_Smile.mp3")
+print(img.toString())
+
+
+print("\n---- Hero")
+hero = ID3file("Various-Last_Action_Hero/01.ACDC-Big_Gun.mp3")
+print(hero.toString())
+
+
+print("\n---- Touch")
+# Touch: no image
+# [APIC] :  JPEG | RGB | (570, 570)
+# self.image.info={'jfif': 257, 'jfif_version': (1, 1), 'dpi': (72, 72), 'jfif_unit': 1, 'jfif_density': (72, 72), 'progressive': 1, 'progression': 1}
+touch = ID3file("July_Talk-Touch/01.Picturing_Love.mp3")
+touch.convert()
+print(touch.toString())
+touch.save("July_Talk-Touch/01.Picturing_Love__.mp3")
