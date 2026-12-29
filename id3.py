@@ -30,6 +30,15 @@ apic_size = 256
 
 
 ###########################################################
+def chunk2str(chunk) -> str:
+    ret = ""
+    for c in chunk:
+        if len(ret) > 0:
+            ret += " "
+        ret += f"{c:#02x}"
+    return ret
+
+
 def filesize(file) -> int:
     current = file.tell()
     file.seek(0, os.SEEK_END)
@@ -37,6 +46,17 @@ def filesize(file) -> int:
     file.seek(current)
     return size
 
+def synchunsafe32read(chunk) -> int:
+    if len(chunk) != 4:
+        return None
+    value = 0
+    for byte in chunk:
+        if byte > 0xFF:
+            return None
+        value *= 0x100
+        value += byte
+    # print(f"synchunsafe32read({chunk2str(chunk)}): {value=}")
+    return value
 
 def synchsafe32read(chunk) -> int:
     if len(chunk) != 4:
@@ -44,9 +64,10 @@ def synchsafe32read(chunk) -> int:
     value = 0
     for synchsafe in chunk:
         if synchsafe > 0x7F:
-            return None
+            return synchunsafe32read(chunk)
         value *= 0x80
         value += synchsafe
+    # print(f"synchsafe32read({chunk2str(chunk)}): {value=}")
     return value
 
 def synchsafe32write(length) -> bytearray:
@@ -88,7 +109,6 @@ class ID3header:
             return False
         ##
         self.id = chunk[:3].decode(encoding="utf-8")
-        #print(f"{self.id=}")
         if self.id != "ID3":
             print("No ID3 identifier")
             return False
@@ -96,7 +116,6 @@ class ID3header:
         self.major = chunk[3]
         self.revision = chunk[4]
         self.version = f"ID3v2.{self.major}.{self.revision}"
-        #print(f"{self.version=}")
         if self.major == 255 or self.revision == 255:
             print("Invalid ID3 version")
             return False
@@ -115,8 +134,11 @@ class ID3header:
         return True
 
     def convert(self, size : int) -> None:
+        self.major    = 4
+        self.revision = 0
         self.length = size
-        self.chunk = self.chunk[:6] + synchsafe32write(size)
+        #                 "ID3"          major                   revision                   flags              length
+        self.chunk = self.chunk[:3] + self.major.to_bytes() + self.revision.to_bytes() + self.chunk[5:6] + synchsafe32write(size)
         return
 
     def datasize(self) -> int:
@@ -171,6 +193,10 @@ class ID3_APIC(ID3data):
         ##
         self.desc = extractstr(chunk[idx:])
         idx += len(self.desc) + 1
+        ##
+        if chunk[idx] == 0x00:
+            # Skip additional description null.
+            idx += 1
         ##
         self.hdr = chunk[:idx]
         self.data = chunk[idx:]
@@ -247,23 +273,23 @@ class ID3_TALB(ID3_TXT):
         # https://mutagen-specs.readthedocs.io/en/latest/id3/id3v2.4.0-frames.html#talb
         return
 
-    def convert(self):
-        global apic_size
-        print("TODO: TALB conversion")
-        #self.txt = "Blaat".encode(encoding="ISO-8859-1").decode(encoding="ISO-8859-1")
-        #self.txt = codecs.encode("Blaat", encoding='utf-16-be', errors='strict').decode(encoding="ISO-8859-1")
-        #self.txt = unicode("Blaat", "ISO-8859-1")
-        print(f"{self.enc=} {self.chunk[0]=}")
-        # Force utf-16
-        self.enc = 1
-        print(f"{self.chunk}")
-        #self.chunk = b'\x01' + codecs.BOM_UTF16_LE + f"{apic_size}".encode("utf-16-le")
-        self.chunk = self.enc.to_bytes() + codecs.BOM_UTF16_LE + f"{apic_size}".encode("utf-16-le")
-        self.parse()
-        #self.txt = self.chunk.decode(encoding="ISO-8859-1")
-        print(f"{self.chunk}")
-        #self.chunk = self.txt.encode(encoding="ISO-8859-1")
-        return
+    # def convert(self):
+    #     global apic_size
+    #     print("TODO: TALB conversion")
+    #     #self.txt = "Blaat".encode(encoding="ISO-8859-1").decode(encoding="ISO-8859-1")
+    #     #self.txt = codecs.encode("Blaat", encoding='utf-16-be', errors='strict').decode(encoding="ISO-8859-1")
+    #     #self.txt = unicode("Blaat", "ISO-8859-1")
+    #     print(f"{self.enc=} {self.chunk[0]=}")
+    #     # Force utf-16
+    #     self.enc = 1
+    #     print(f"{self.chunk}")
+    #     #self.chunk = b'\x01' + codecs.BOM_UTF16_LE + f"{apic_size}".encode("utf-16-le")
+    #     self.chunk = self.enc.to_bytes() + codecs.BOM_UTF16_LE + f"{apic_size}".encode("utf-16-le")
+    #     self.parse()
+    #     #self.txt = self.chunk.decode(encoding="ISO-8859-1")
+    #     print(f"{self.chunk}")
+    #     #self.chunk = self.txt.encode(encoding="ISO-8859-1")
+    #     return
 
 
 ###########################################################
@@ -297,7 +323,7 @@ class ID3frame:
         ##
         self.length = synchsafe32read(chunk[4:8])
         if self.length == None or self.length == 0:
-            print("Invalid frame size")
+            print(f"Invalid frame size {self.length=} [{chunk[4:8]=}]")
             return False
 
         self.flags = (chunk[8] * 0x100) + chunk[9]
@@ -414,7 +440,7 @@ dir_orig  = f"{dir_music}/Originals"
 
 
 
-print("\n---- Wierd albums")
+print("\n---- Weird albums")
 
 def handlefile(path):
     name = os.path.basename(path)
@@ -442,28 +468,46 @@ loopdirs(dir_orig)
 
 
 
-exit(0)
-
 
 print("\n---- ID3v2.3.0 (invalid)")
+print("01.Dani_California.mp3")
+dani = ID3file(f"{dir_orig}/Red_Hot_Chili_Peppers-Stadium_Arcadium/01.Jupiter/01.Dani_California.mp3")
+print(dani.toString())
+print("\nconvert")
+dani.convert()
+print(dani.toString())
+dani.save("01.Dani_California_.mp3")
+print("\nnew")
+dani = ID3file("01.Dani_California_.mp3")
+print(dani.toString())
 
-img = ID3file(f"{dir_orig}/Red_Hot_Chili_Peppers-Stadium_Arcadium/01.Jupiter/01.Dani_California.mp3")
-print(img.toString())
+# exit(0)
 
-img = ID3file(f"{dir_orig}/Red_Hot_Chili_Peppers-Stadium_Arcadium/02.Mars/01.Desecration_Smile.mp3")
-print(img.toString())
+# img = ID3file(f"{dir_orig}/Red_Hot_Chili_Peppers-Stadium_Arcadium/02.Mars/01.Desecration_Smile.mp3")
+# print(img.toString())
 
 
 print("\n---- Hero")
-hero = ID3file("Various-Last_Action_Hero/01.ACDC-Big_Gun.mp3")
+hero = ID3file(f"{dir_orig}/Various-Last_Action_Hero/01.ACDC-Big_Gun.mp3")
 print(hero.toString())
+hero.convert()
+print(hero.toString())
+hero.save("01.ACDC-Big_Gun_.mp3")
+hero = ID3file("01.ACDC-Big_Gun_.mp3")
+print(hero.toString())
+
+# exit(0)
 
 
 print("\n---- Touch")
 # Touch: no image
 # [APIC] :  JPEG | RGB | (570, 570)
 # self.image.info={'jfif': 257, 'jfif_version': (1, 1), 'dpi': (72, 72), 'jfif_unit': 1, 'jfif_density': (72, 72), 'progressive': 1, 'progression': 1}
-touch = ID3file("July_Talk-Touch/01.Picturing_Love.mp3")
+touch = ID3file(f"{dir_orig}/July_Talk-Touch/01.Picturing_Love.mp3")
+print(touch.toString())
 touch.convert()
 print(touch.toString())
-touch.save("July_Talk-Touch/01.Picturing_Love__.mp3")
+touch.save("01.Picturing_Love_.mp3")
+
+exit(0)
+
