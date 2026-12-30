@@ -1,5 +1,8 @@
 import os
 import io
+import re
+import sys
+import json
 import codecs
 
 from PIL import Image
@@ -20,6 +23,12 @@ from PIL import Image
 # picture quality within the Mazda connect entertainment system.
 apic_size = 256
 
+txt_replacements = None
+
+if len(sys.argv) == 2:
+    with open(sys.argv[1]) as f:
+        txt_replacements = json.load(f)
+        print(txt_replacements)
 
 
 ###########################################################
@@ -38,6 +47,8 @@ def chunk2str(chunk) -> str:
         ret += f"{c:#02x}"
     return ret
 
+def str2chunk(string : str) -> bytearray:
+    return bytes(string, encoding="ISO-8859-1") + int(0).to_bytes()
 
 def filesize(file) -> int:
     current = file.tell()
@@ -207,6 +218,9 @@ class ID3_APIC(ID3data):
         global apic_size
         # Gonna use Pillow and fake files to open and convert (aka save) images.
         with Image.open(io.BytesIO(self.data)) as image:
+            #
+            # APIC Data
+            #
             #print(f"++++convertA+++++ {image.info=}")
             # Make square
             width = image.size[0]
@@ -224,11 +238,17 @@ class ID3_APIC(ID3data):
                 image = image.resize(size = (apic_size, apic_size), resample = Image.LANCZOS)
             # Force a non-progressive image (saving a file seems the only way to do that).
             fake_file = io.BytesIO()
-            image.save(fake_file,"jpeg", progressive=False)
+            image.save(fake_file, format="JPEG", progressive=False)
             fake_file.seek(0)
             self.data = fake_file.read()
-            #Image.LANCZOS
-            #image = Image.open(fake_file)
+
+            #
+            # APIC Header
+            #
+            self.enc  = 0
+            self.mime = "image/jpeg"
+            self.desc = ""
+            self.hdr = self.enc.to_bytes() + str2chunk(self.mime) + self.type.to_bytes() + str2chunk(self.desc)
             #print(f"++++convertB+++++ {image.info=}")
         return
 
@@ -264,32 +284,26 @@ class ID3_TXT(ID3data):
             self.txt = f"{self.chunk[1:]}"
         return
 
+    def convert(self) -> None:
+        global txt_replacements
+        for json in txt_replacements:
+            if re.search(json["original"], self.txt):
+                print(f"\"{self.txt}\" -> \"{json["replacement"]}\"")
+                self.enc = 0
+                self.txt = json["replacement"]
+                self.chunk = self.enc.to_bytes() + str2chunk(self.txt)
+                print(f"{chunk2str(self.chunk)=}")
+                return
+        return
+
+    def toArray(self) -> bytearray:
+        if len(self.txt) > 1:
+            return self.chunk
+        return None
+
     def toString(self) -> str:
         return f"\"{self.txt}\""
 
-class ID3_TALB(ID3_TXT):
-    def __init__(self, chunk):
-        super().__init__(chunk)
-        # https://mutagen-specs.readthedocs.io/en/latest/id3/id3v2.4.0-frames.html#talb
-        return
-
-    # def convert(self):
-    #     global apic_size
-    #     print("TODO: TALB conversion")
-    #     #self.txt = "Blaat".encode(encoding="ISO-8859-1").decode(encoding="ISO-8859-1")
-    #     #self.txt = codecs.encode("Blaat", encoding='utf-16-be', errors='strict').decode(encoding="ISO-8859-1")
-    #     #self.txt = unicode("Blaat", "ISO-8859-1")
-    #     print(f"{self.enc=} {self.chunk[0]=}")
-    #     # Force utf-16
-    #     self.enc = 1
-    #     print(f"{self.chunk}")
-    #     #self.chunk = b'\x01' + codecs.BOM_UTF16_LE + f"{apic_size}".encode("utf-16-le")
-    #     self.chunk = self.enc.to_bytes() + codecs.BOM_UTF16_LE + f"{apic_size}".encode("utf-16-le")
-    #     self.parse()
-    #     #self.txt = self.chunk.decode(encoding="ISO-8859-1")
-    #     print(f"{self.chunk}")
-    #     #self.chunk = self.txt.encode(encoding="ISO-8859-1")
-    #     return
 
 
 ###########################################################
@@ -341,10 +355,12 @@ class ID3frame:
         ##
         if self.id == "APIC":
             self.data = ID3_APIC(chunk)
-        elif self.id == "TALB":
-            self.data = ID3_TALB(chunk)
-        else:
+        # elif self.id == "TALB":
+        #     self.data = ID3_TALB(chunk)
+        elif self.id.startswith("T"):
             self.data = ID3_TXT(chunk)
+        else:
+            self.data = ID3data(chunk)
         return True
 
     def convert(self) -> None:
@@ -366,9 +382,15 @@ class ID3frame:
         return self.id == "0000"
 
     def toArray(self) -> bytearray:
-        return self.hdr + self.data.toArray()
+        darray = self.data.toArray()
+        if darray is None:
+            return None
+        return self.hdr + darray
 
     def toString(self) -> str:
+        darray = self.data.toArray()
+        if darray is None:
+            return f"[{self.id}] : None"
         return f"[{self.id}] : {self.data.toString()}"
 
 
@@ -412,15 +434,18 @@ class ID3file:
         with open(filename, "wb") as file:
             file.write(self.hdr.toArray())
             for f in self.frames:
-                file.write(f.toArray())
+                farray = f.toArray()
+                if farray is not None:
+                    file.write(farray)
             file.write(self.mp3)
         return
 
     def toArray(self) -> bytearray:
         ret = self.hdr.toArray()
         for f in self.frames:
-            ret += f.toArray()
-        # TODO: Add MP3 data
+            farray = f.toArray()
+            if farray is not None:
+                ret += farray
         return ret
 
     def toString(self) -> str:
@@ -483,7 +508,13 @@ print(dani.toString())
 
 # exit(0)
 
-# img = ID3file(f"{dir_orig}/Red_Hot_Chili_Peppers-Stadium_Arcadium/02.Mars/01.Desecration_Smile.mp3")
+print("01.Around_The_World.mp3")
+around = ID3file(f"{dir_orig}/Red_Hot_Chili_Peppers-Californication/01.Around_The_World.mp3")
+print(around.toString())
+print("\nconvert")
+around.convert()
+print(around.toString())
+around.save("01.Around_The_World_.mp3")
 # print(img.toString())
 
 
@@ -495,8 +526,6 @@ print(hero.toString())
 hero.save("01.ACDC-Big_Gun_.mp3")
 hero = ID3file("01.ACDC-Big_Gun_.mp3")
 print(hero.toString())
-
-# exit(0)
 
 
 print("\n---- Touch")

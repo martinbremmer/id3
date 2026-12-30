@@ -1,0 +1,14 @@
+[
+    {
+        "original": "Last Action Hero: Music From the Original Motion Picture",
+        "replacement": "Last Action Hero"
+    },
+    {
+        "original": "Tour of Duty 3: The Strongest Popclassics From the 60's: The Platinum Edition",
+        "replacement": "Tour of Duty 3"
+    },
+    {
+        "original": "replaygain_.*",
+        "replacement": ""
+    }
+]
