@@ -4,6 +4,7 @@ import re
 import sys
 import json
 import codecs
+import pathlib
 
 from PIL import Image
 
@@ -28,7 +29,9 @@ txt_replacements = None
 if len(sys.argv) == 2:
     with open(sys.argv[1]) as f:
         txt_replacements = json.load(f)
-        print(txt_replacements)
+        print(f"[    ]: Replacements: {sys.argv[1]}")
+else:
+    print("[    ]: No replacements file.")
 
 
 ###########################################################
@@ -168,8 +171,9 @@ class ID3header:
 
 ###########################################################
 class ID3data:
-    def __init__(self, chunk):
+    def __init__(self, chunk, version : int):
         self.chunk = chunk
+        self.version = version
         return
 
     def convert(self) -> None:
@@ -188,8 +192,8 @@ class ID3data:
 
 
 class ID3_APIC(ID3data):
-    def __init__(self, chunk):
-        super().__init__(chunk)
+    def __init__(self, chunk, version : int):
+        super().__init__(chunk, version)
         # https://mutagen-specs.readthedocs.io/en/latest/id3/id3v2.4.0-frames.html#apic
         idx = 0
         ##
@@ -264,8 +268,8 @@ class ID3_APIC(ID3data):
 
 
 class ID3_TXT(ID3data):
-    def __init__(self, chunk):
-        super().__init__(chunk)
+    def __init__(self, chunk, version : int):
+        super().__init__(chunk, version)
         self.enc = None
         self.txt = None
         self.parse()
@@ -286,14 +290,15 @@ class ID3_TXT(ID3data):
 
     def convert(self) -> None:
         global txt_replacements
-        for json in txt_replacements:
-            if re.search(json["original"], self.txt):
-                print(f"\"{self.txt}\" -> \"{json["replacement"]}\"")
-                self.enc = 0
-                self.txt = json["replacement"]
-                self.chunk = self.enc.to_bytes() + str2chunk(self.txt)
-                print(f"{chunk2str(self.chunk)=}")
-                return
+        if txt_replacements is not None:
+            for json in txt_replacements:
+                if re.search(json["original"], self.txt):
+                    # print(f"\"{self.txt}\" -> \"{json["replacement"]}\"")
+                    self.enc = 0
+                    self.txt = json["replacement"]
+                    self.chunk = self.enc.to_bytes() + str2chunk(self.txt)
+                    # print(f"{chunk2str(self.chunk)=}")
+                    return
         return
 
     def toArray(self) -> bytearray:
@@ -308,8 +313,9 @@ class ID3_TXT(ID3data):
 
 ###########################################################
 class ID3frame:
-    def __init__(self):
+    def __init__(self, version : int):
         self.id = None
+        self.version = version
         self.length = None
         self.flags = None
         self.data = None
@@ -335,7 +341,10 @@ class ID3frame:
         if not self.id.isupper() or not self.id.isalnum():
             print(f"WARNING: Invalid frame ID \"{self.id}\"")
         ##
-        self.length = synchsafe32read(chunk[4:8])
+        if self.version < 4:
+            self.length = synchunsafe32read(chunk[4:8])
+        else:
+            self.length = synchsafe32read(chunk[4:8])
         if self.length == None or self.length == 0:
             print(f"Invalid frame size {self.length=} [{chunk[4:8]=}]")
             return False
@@ -354,13 +363,13 @@ class ID3frame:
             return False
         ##
         if self.id == "APIC":
-            self.data = ID3_APIC(chunk)
+            self.data = ID3_APIC(chunk, self.version)
         # elif self.id == "TALB":
         #     self.data = ID3_TALB(chunk)
         elif self.id.startswith("T"):
-            self.data = ID3_TXT(chunk)
+            self.data = ID3_TXT(chunk, self.version)
         else:
-            self.data = ID3data(chunk)
+            self.data = ID3data(chunk, self.version)
         return True
 
     def convert(self) -> None:
@@ -403,7 +412,7 @@ class ID3file:
         self.mp3 = None
         with open(filename, "rb") as file:
             size = filesize(file)
-            print(f"{size=}")
+            # print(f"{size=}")
 
             self.hdr = ID3header()
             if not self.hdr.parse(file.read(10)):
@@ -411,7 +420,7 @@ class ID3file:
 
             end = file.tell() + self.hdr.datasize()
             while file.tell() < end:
-                frame = ID3frame()
+                frame = ID3frame(self.hdr.major)
                 if frame.header(file.read(10)):
                     frame.payload(file.read(frame.datasize()))
                     self.frames.append(frame)
@@ -455,88 +464,48 @@ class ID3file:
         return ret
 
 
-dir_music = "/home/martinb/Music"
-dir_apic  = f"{dir_music}/ID3/Match/Apic"
-dir_orig  = f"{dir_music}/Originals"
-
-
-
-
-
-
-
-print("\n---- Weird albums")
-
-def handlefile(path):
-    name = os.path.basename(path)
+###########################################################
+def handlefile(src_dir, dst_dir, name, force : bool = False) -> None:
+    name = os.path.basename(name)
     _, extension = os.path.splitext(name)
     if extension == ".mp3":
-        if name.startswith("01."):
-            print(f"\n{path}")
-            try:
-                img = ID3file(path)
-                print(f"{img.toString()}")
-            except Exception as e:
-                print(f"{e}")
+        src_file = os.path.join(src_dir, name)
+        dst_file = os.path.join(dst_dir, name)
+        # TODO: Remove this test. For now, just only convert first mp3s to check if all works.
+        if name.startswith("1.") or name.startswith("01."):
+            # print(f"\n{src_file} -> {dst_file}")
+            if not force and os.path.isfile(dst_file):
+                print(f"[SKIP]: {src_file}")
+            else:
+                try:
+                    pathlib.Path(dst_dir).mkdir(parents=True, exist_ok=True)
+                    id3 = ID3file(src_file)
+                    # print(f"{id3.toString()}")
+                    id3.convert()
+                    id3.save(dst_file)
+                    print(f"[DONE]: {src_file}")
+                except Exception as e:
+                    print(f"[FAIL]: {src_file} [{e}]")
     return
 
 
-def loopdirs(root):
-    for entry in os.scandir(root):
+def loopdirs(src, dst, middle, force : bool = False) -> None:
+    middle = middle.removeprefix("/")
+    src_path = os.path.join(src, middle)
+    dst_path = os.path.join(dst, middle)
+    # print(f"loopdirs({src}, {dst}, {middle}): {src_path} -> {dst_path}")
+    for entry in os.scandir(src_path):
         if entry.is_file():  # check if it's a file
-            handlefile(entry.path)
+            handlefile(src_path, dst_path, os.path.basename(entry.path), force)
         if entry.is_dir():
-            loopdirs(entry.path)
+            loopdirs(src, dst, entry.path.removeprefix(src), force)
     return
 
-loopdirs(dir_orig)
 
 
+###########################################################
 
-
-print("\n---- ID3v2.3.0 (invalid)")
-print("01.Dani_California.mp3")
-dani = ID3file(f"{dir_orig}/Red_Hot_Chili_Peppers-Stadium_Arcadium/01.Jupiter/01.Dani_California.mp3")
-print(dani.toString())
-print("\nconvert")
-dani.convert()
-print(dani.toString())
-dani.save("01.Dani_California_.mp3")
-print("\nnew")
-dani = ID3file("01.Dani_California_.mp3")
-print(dani.toString())
-
-# exit(0)
-
-print("01.Around_The_World.mp3")
-around = ID3file(f"{dir_orig}/Red_Hot_Chili_Peppers-Californication/01.Around_The_World.mp3")
-print(around.toString())
-print("\nconvert")
-around.convert()
-print(around.toString())
-around.save("01.Around_The_World_.mp3")
-# print(img.toString())
-
-
-print("\n---- Hero")
-hero = ID3file(f"{dir_orig}/Various-Last_Action_Hero/01.ACDC-Big_Gun.mp3")
-print(hero.toString())
-hero.convert()
-print(hero.toString())
-hero.save("01.ACDC-Big_Gun_.mp3")
-hero = ID3file("01.ACDC-Big_Gun_.mp3")
-print(hero.toString())
-
-
-print("\n---- Touch")
-# Touch: no image
-# [APIC] :  JPEG | RGB | (570, 570)
-# self.image.info={'jfif': 257, 'jfif_version': (1, 1), 'dpi': (72, 72), 'jfif_unit': 1, 'jfif_density': (72, 72), 'progressive': 1, 'progression': 1}
-touch = ID3file(f"{dir_orig}/July_Talk-Touch/01.Picturing_Love.mp3")
-print(touch.toString())
-touch.convert()
-print(touch.toString())
-touch.save("01.Picturing_Love_.mp3")
-
-exit(0)
-
+# TODO: Add ArgParse and __main__
+dir_src = "/run/media/martinb/HDD1/cds"
+dir_dst = "/run/media/martinb/TESTS"
+loopdirs(dir_src, dir_dst, "", force=True)
